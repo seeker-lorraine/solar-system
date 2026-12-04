@@ -22,10 +22,72 @@
 
   function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
+  /* 所有视角 / 缩放变量都写在 stage(.universe) 上：自定义属性定义在 :root 时，
+     每次修改都会让整棵 DOM 的 computed style 失效；缩放时 --zoom 每帧变化，
+     会把 body 背景、说明面板、信息卡一起拖进重算。.solar-syst 与两层星空
+     伪元素都不依赖 --zoom，收窄到舞台子树没有副作用。
+     · --yaw / --pitch            实时视角，给 3D 舞台与 billboard 补偿；
+     · --view-yaw / --view-pitch  只驱动球面渐变，见 syncView 说明；
+     · --zoom                     由 .universe 的 scale() 消费。 */
+  var stage = document.querySelector('.universe') || root;
+  var FREEZE_ZOOM = 1.2;   // 超过这个倍率，拖拽期间冻结球面光照
+  var HEAVY_ZOOM = 1.8;    // 超过这个倍率，卸载装饰性大合成层（见 is-zoomed）
+
+  var rafId = 0;
+  var lastYaw = NaN, lastPitch = NaN, lastZoom = NaN, lastView = '';
+  var rotating = false;
+  var heavyZoom = false;
+
+  /* 只有真正滑动（超过点按阈值）才标记旋转中：触屏 :hover 有粘滞性，
+     单纯点按天体不应被这个状态影响，否则点按选中 / 数据卡会失效。 */
+  function setRotating(on) {
+    if (on === rotating) { return; }
+    rotating = on;
+    body.classList.toggle('is-rotating', on);
+  }
+
+  /* 放大到接近上限时，12 个被 orb 动画提升的轨道盘 + 两层 1800×1800 星空
+     点阵 + 320px 超采样日冕会一起争抢移动 GPU 显存；显存不足时合成层被
+     临时驱逐，露出的就是深空底色（用户看到的「太阳位置黑色闪烁」）。
+     用类名让 CSS 提前卸载装饰层，缩回阈值以下自动恢复。 */
+  function setHeavyZoom(on) {
+    if (on === heavyZoom) { return; }
+    heavyZoom = on;
+    body.classList.toggle('is-zoomed', on);
+  }
+
+  function syncView() {
+    var v = yaw.toFixed(2) + '|' + pitch.toFixed(2);
+    if (v === lastView) { return; }
+    lastView = v;
+    stage.style.setProperty('--view-yaw', yaw.toFixed(2) + 'deg');
+    stage.style.setProperty('--view-pitch', pitch.toFixed(2) + 'deg');
+  }
+
+  function flush() {
+    rafId = 0;
+    if (yaw !== lastYaw || pitch !== lastPitch) {
+      lastYaw = yaw; lastPitch = pitch;
+      stage.style.setProperty('--yaw', yaw.toFixed(2) + 'deg');
+      stage.style.setProperty('--pitch', pitch.toFixed(2) + 'deg');
+      /* 放大后各天体的多层渐变重绘面积按 zoom² 增长，逐帧重算会让移动端合成层
+         来不及上传而闪烁。放大拖拽时冻结球面光照，松手再一次性同步；未放大时
+         保持实时跟随，交互观感不变。 */
+      if (!body.classList.contains('is-dragging') || zoom <= FREEZE_ZOOM) {
+        syncView();
+      }
+    }
+    if (zoom !== lastZoom) {
+      lastZoom = zoom;
+      stage.style.setProperty('--zoom', zoom.toFixed(3));
+      setHeavyZoom(zoom > HEAVY_ZOOM);
+    }
+  }
+
+  /* 移动端 pointermove 可达 120Hz，合并成「一帧一次」并只写变化的变量，
+     避免两帧之间反复失效 3D 合成层。 */
   function apply() {
-    root.style.setProperty('--yaw', yaw.toFixed(2) + 'deg');
-    root.style.setProperty('--pitch', pitch.toFixed(2) + 'deg');
-    root.style.setProperty('--zoom', zoom.toFixed(3));
+    if (!rafId) { rafId = window.requestAnimationFrame(flush); }
   }
 
   /* 监听 document：这样在说明面板、信息卡上方按下也能拖动 */
@@ -48,6 +110,7 @@
       if (!pinch) {
         pinch = { d: d, zoom: zoom };
         drag = null;                    // 双指时取消旋转，避免打架
+        setRotating(true);              // 缩放同样要冻结触屏粘滞的 hover 链路
       } else {
         zoom = clamp(pinch.zoom * (d / pinch.d), MIN_ZOOM, MAX_ZOOM);
         apply();
@@ -61,6 +124,7 @@
     var dy = e.clientY - drag.y;
     drag.moved = Math.max(drag.moved, Math.abs(dx) + Math.abs(dy));
     if (drag.moved <= TAP_SLOP) return;   // 还没超过阈值 → 当成点按
+    setRotating(true);                    // 确认为滑动：冻结 hover / 数据卡反馈
     yaw = drag.yaw + dx * DEG;
     pitch = clamp(drag.pitch - dy * DEG, -MAX_PITCH, MAX_PITCH);
     apply();
@@ -90,6 +154,8 @@
     if (Object.keys(pts).length === 0) {
       pinch = null;
       body.classList.remove('is-dragging');
+      setRotating(false);   // 解冻命中与反馈，松手后数据卡可正常弹出
+      syncView();   // 解冻：把放大拖拽期间冻结的球面光照同步到最终视角
     }
   }
   document.addEventListener('pointerup', endDrag);
@@ -122,6 +188,8 @@
     drag = null;
     pinch = null;
     body.classList.remove('is-dragging');
+    setRotating(false);
+    syncView();   // 切走标签页时也要解冻，避免回来后球面停在旧角度
   });
 
   /* ── 左侧天体列表 ⇄ 右侧天体 联动 ──────────────────────────

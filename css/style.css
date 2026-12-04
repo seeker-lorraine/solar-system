@@ -48,7 +48,10 @@ body {
   -webkit-font-smoothing: antialiased;
   color: #fff;
   background: radial-gradient(ellipse at bottom, #1C2837 0%, #050608 100%);
-  background-attachment: fixed;
+  /* 页面 overflow:hidden 永不滚动，绝不要用 background-attachment: fixed：
+     移动 WebKit 在有 3D 变换 / 缩放的页面上会为它单独重合成，是「黑块」的
+     常见来源。给一个与渐变末端同色的兜底色，背景层缺失时也不会露出白屏。 */
+  background-color: #050608;
 }
 
 h1 {
@@ -212,17 +215,28 @@ code {
      和选中放大（2.6 倍）拉伸近 8 倍后会发糊；8 倍超采样保证极限拉伸下依然锐利
      （峰值显存只在选中瞬间变大，松开后恢复）。 */
   --tex: 8;
-  /* --zoom 由 js/view.js 写入（滚轮 / 双指缩放），删掉脚本时取兜底值 1 */
-  -webkit-transform: scale(calc(var(--scale) * var(--zoom, 1)));
-          transform: scale(calc(var(--scale) * var(--zoom, 1)));
+  /* 只在这里做「静态」响应式缩放：--scale 由媒体查询给出，页面生命周期内不变。
+     --zoom 绝不参与本元素的 transform —— 否则两层 1800×1800 的星空点阵会被
+     一起拉到 5400×5400，超过移动 GPU 常见贴图上限而分块光栅化（画面闪烁）。
+     动态缩放改由 .universe 承担，星空层不再随 --zoom 改变贴图尺寸。 */
+  -webkit-transform: scale(var(--scale, 1));
+          transform: scale(var(--scale, 1));
   /* 3D 透视：只在拖拽倾斜时才看得出来，平视状态下无副作用 */
   -webkit-perspective: 1400px;
           perspective: 1400px;
 }
 
-/* 3D 舞台：只有天体跟着拖拽旋转，星空伪元素留在 .solar-syst 上不转。
-   注意 --yaw / --pitch 只写在 var() 的兜底里，不要再在 .solar-syst 上声明，
-   否则会盖掉 JS 写在 <html> 上的值，拖拽会失效。 */
+/* 3D 舞台：只有天体跟着拖拽旋转 / 缩放，星空伪元素留在 .solar-syst 上不转、不动态缩放。
+   视角变量由 js/view.js 写在本元素（.universe）上，分两组：
+     --yaw / --pitch            实时值，给 3D 舞台、太阳、billboard 反向旋转用，每帧更新；
+     --view-yaw / --view-pitch  只驱动各天体的多层球面渐变。放大后渐变重绘面积按
+                                zoom² 增长，逐帧重算会让移动端合成层闪烁，所以放大
+                                拖拽期间冻结、松手才同步（未放大时仍实时跟随）。
+   --zoom 也写在本元素上，由本元素的 scale() 消费；父子两层缩放相乘，
+   与原「.solar-syst: scale(--scale * --zoom)」等价。写在 stage 而非 :root，
+   缩放时不会让整棵 DOM 的 computed style 失效；星空层贴图尺寸恒定
+   （只随静态 --scale 变化），整层完全静止。
+   注意：不要在 CSS 里声明这些变量，否则会盖掉 JS 写入的值。 */
 .universe {
   position: absolute;
   top: 0;
@@ -231,8 +245,8 @@ code {
   height: 100%;
   -webkit-transform-style: preserve-3d;
           transform-style: preserve-3d;
-  -webkit-transform: rotateX(var(--pitch, 0deg)) rotateY(var(--yaw, 0deg));
-          transform: rotateX(var(--pitch, 0deg)) rotateY(var(--yaw, 0deg));
+  -webkit-transform: scale(var(--zoom, 1)) rotateX(var(--pitch, 0deg)) rotateY(var(--yaw, 0deg));
+          transform: scale(var(--zoom, 1)) rotateX(var(--pitch, 0deg)) rotateY(var(--yaw, 0deg));
 }
 /* 360° 观看必须能看到背面，否则转过 90° 整个星系会凭空消失
    （特异性 (0,2,1) > .solar-syst div 的 (0,1,1)，不受书写顺序影响） */
@@ -305,23 +319,80 @@ code {
   -webkit-animation: starShimmer 9s ease-in-out infinite;
           animation: starShimmer 9s ease-in-out infinite;
 }
+/* 两层星空各自固定为独立合成层：starShimmer 只改 opacity，不重绘点阵。
+   明确提升可避免 iOS Safari 在 .universe 每帧 3D 变换时反复创建 / 销毁
+   这块 1800×1800 的贴图（分块光栅化 = 闪烁）。这里不用 will-change: transform，
+   它在部分移动端会压平 preserve-3d 上下文。 */
+.solar-syst:before,
+.solar-syst:after {
+  will-change: opacity;
+}
+/* 拖拽 / 旋转期间暂停两层星空的明暗呼吸：它们是 1800×1800 的 box-shadow
+   合成层，少一次大面积合成就少一次抖动；插值连续，松手续播不会跳变。 */
+body.is-dragging .solar-syst:before,
+body.is-dragging .solar-syst:after,
+body.is-rotating .solar-syst:before,
+body.is-rotating .solar-syst:after {
+  -webkit-animation-play-state: paused;
+          animation-play-state: paused;
+}
+/* ── 高倍率图层降级（zoom > HEAVY_ZOOM，由 view.js 加 is-zoomed） ────
+   放大到接近上限时，12 个被 orb 动画提升的轨道盘 + 两层 1800×1800 星空
+   点阵 + 320px 超采样日冕会一起争抢移动 GPU 显存；显存不足时合成层被
+   临时驱逐，露出的就是深空底色 —— 用户看到的「太阳位置黑色闪烁」。
+   这里主动卸载最贵的装饰层，把预算留给太阳与轨道；缩回阈值以下自动恢复。 */
+body.is-zoomed .solar-syst:before,
+body.is-zoomed .solar-syst:after {
+  -webkit-animation: none;
+          animation: none;
+  will-change: auto;   /* 撤销常驻提升：1800×1800 的点阵不该长期占着显存 */
+  opacity: 1;          /* starShimmer 停掉后保持满亮度，不忽然变暗 */
+}
+body.is-zoomed .solar-syst .universe > div.sun {
+  -webkit-box-shadow: none;
+          box-shadow: none;   /* 去掉两层大 blur，太阳主层只剩纯渐变圆 */
+}
+body.is-zoomed .solar-syst .universe > div.sun:after {
+  -webkit-animation: none;
+          animation: none;
+  opacity: 1;
+  /* 静态 box-shadow 日冕被卸载后，由这层静态渐变独自承担日冕，
+     略加浓以保持亮度；仍然只是一次性贴图，不逐帧重绘。 */
+  background: radial-gradient(circle closest-side,
+    rgba(255, 176, 40, 0) 0 44%,
+    rgba(255, 176, 40, 0.52) 50%,
+    rgba(255, 122, 20, 0.30) 62%,
+    rgba(255, 90, 10, 0) 100%);
+}
+body.is-zoomed .solar-syst .universe > div.sun:focus:after {
+  background: radial-gradient(circle closest-side,
+    rgba(255, 200, 80, 0) 0 44%,
+    rgba(255, 208, 90, 0.70) 50%,
+    rgba(255, 150, 30, 0.42) 62%,
+    rgba(255, 110, 20, 0) 100%);
+}
 .solar-syst div {
   border-radius: 1000px;
   top: 50%;
   left: 50%;
   position: absolute;
   /* 注意：这里不要再写 z-index，否则特异性 (0,1,1) 会盖掉各行星自己的
-     .mercury / .pluto 层级，导致最外层轨道（冥王星）抢走所有 hover 命中 */
-  -webkit-backface-visibility: hidden;
-          backface-visibility: hidden;
+     .mercury / .pluto 层级，导致最外层轨道（冥王星）抢走所有 hover 命中。
+     各行星自己的 z-index 也只有「2D 命中层级」作用：preserve-3d 下不参与
+     深度排序，删掉反而会破坏 hover，所以保留。 */
+  /* 全舞台统一 visible：顶层轨道盘（.solar-syst .universe > div）本来就是
+     visible，若嵌套层（如 .moon）保持 hidden，转到 90° 附近会有一批图层
+     突然被剔除 / 恢复，深度排序随之重排，表现为旋转时整片闪烁。 */
+  -webkit-backface-visibility: visible;
+          backface-visibility: visible;
   /* 注意：绝不能写 will-change: transform —— 它会把轨道圆盘提升成独立合成层，
      在 iOS Safari / Android Chrome 上压平 preserve-3d 上下文，导致 billboard 失效
      （星球被压成椭圆）且轨道不再按深度排序（立体感消失）。性能靠现代 GPU 硬扛即可。 */
 }
+/* 不给 border-color 加过渡：最外层轨道盘直径 780px，0.3s 的颜色插值会让
+   这整圈超大 border 逐帧重绘；直接切换只重绘一次。 */
 .solar-syst div:not(.sun) {
   border: 1px solid var(--orbit-line);
-  -webkit-transition: border-color .3s ease;
-          transition: border-color .3s ease;
 }
 .solar-syst div:not(.sun):not(.asteroids-belt):hover {
   border-color: rgba(255, 255, 255, 0.45);
@@ -331,8 +402,9 @@ code {
   border-radius: 100px;
   content: "";
   position: absolute;
-  -webkit-transition: scale .25s ease, box-shadow .25s ease;
-          transition: scale .25s ease, box-shadow .25s ease;
+  /* 同理不再过渡 box-shadow：hover / focus 的光晕按 --tex 放大 8 倍绘制，
+     逐帧插值重绘代价极高。--s 走 transform（合成层），而自定义属性本来
+     就不参与 transition —— 原先的 transition: scale 是无效残留。 */
 }
 /* 小屏缩放时给天体本体做尺寸补偿（小行星带是纹理，不参与）。
    billboard 动画同时抵消「轨道自转 + 视角旋转」，让星球始终正对镜头保持圆形，
@@ -360,21 +432,19 @@ code {
   -webkit-box-shadow: inset 0 calc(6px * var(--tex, 1)) 0 calc(-2px * var(--tex, 1)) rgba(0, 0, 0, 0.25), 0 0 0 calc(3px * var(--tex, 1)) rgba(255, 255, 255, 0.3), 0 0 calc(20px * var(--tex, 1)) calc(5px * var(--tex, 1)) rgba(255, 255, 255, 0.4);
           box-shadow: inset 0 calc(6px * var(--tex, 1)) 0 calc(-2px * var(--tex, 1)) rgba(0, 0, 0, 0.25), 0 0 0 calc(3px * var(--tex, 1)) rgba(255, 255, 255, 0.3), 0 0 calc(20px * var(--tex, 1)) calc(5px * var(--tex, 1)) rgba(255, 255, 255, 0.4);
 }
-/* 太阳的 box-shadow 被 sunGlow 动画占用，改用 filter 做选中反馈 */
+/* 选中反馈不用 filter：filter 非 none 会强制把 preserve-3d 压平为 flat，
+   且 .universe 每帧 3D 变换时这层都要重新合成。改为一次性切换到更亮的
+   静态日冕，重绘只发生在聚焦 / 失焦那一刻。 */
 .sun:focus {
-  filter: brightness(1.25);
+  -webkit-box-shadow: 0 0 calc(10px * var(--tex, 1)) calc(2px * var(--tex, 1)) rgba(255, 140, 30, 0.58), 0 0 calc(28px * var(--tex, 1)) calc(13px * var(--tex, 1)) rgba(255, 215, 60, 0.22);
+          box-shadow: 0 0 calc(10px * var(--tex, 1)) calc(2px * var(--tex, 1)) rgba(255, 140, 30, 0.58), 0 0 calc(28px * var(--tex, 1)) calc(13px * var(--tex, 1)) rgba(255, 215, 60, 0.22);
 }
-/* 小行星带：悬停 / 选中反馈（整体提亮 + 光晕；带内伪元素无独立 3D 变换，
-   filter 不会破坏 preserve-3d，同太阳的 filter 反馈先例） */
-.solar-syst div.asteroids-belt {
-  -webkit-transition: filter .25s ease;
-          transition: filter .25s ease;
-}
+/* 小行星带同理去掉 filter 及其过渡：它同时带 opacity<1 与 clip-path，本来
+   就是 flat 层，filter 只会让整片 340px 点阵每帧重新光栅化。改用静态高亮
+   渐变，alpha 略高以补偿失去 brightness 的提亮感。 */
 .asteroids-belt:is(:hover, :focus) {
-  -webkit-filter: brightness(1.55);
-          filter: brightness(1.55);
   /* 选中 = 高亮整片区域：火星轨道（r≈95）到木星轨道（r≈170）之间的环带 */
-  background: radial-gradient(circle, rgba(255, 255, 255, 0) 0 94px, rgba(255, 255, 255, 0.18) 97px 162px, rgba(255, 255, 255, 0) 168px);
+  background: radial-gradient(circle, rgba(255, 255, 255, 0) 0 94px, rgba(255, 235, 200, 0.26) 97px 162px, rgba(255, 255, 255, 0) 168px);
 }
 .solar-syst div:not(.asteroids-belt):before {
   -webkit-box-shadow: inset 0 calc(6px * var(--tex, 1)) 0 calc(-2px * var(--tex, 1)) rgba(0, 0, 0, 0.25);
@@ -382,10 +452,11 @@ code {
 }
 
 .sun {
-  /* 写实风：光球更亮的核心 + 向边缘的临边昏暗 */
+  /* 写实风：光球更亮的核心 + 向边缘的临边昏暗。
+     太阳是自发光等离子体球，各向同性，没有需要随视角移动的地貌；这里刻意
+     不用 sin(var(--yaw)) 视角联动渐变 —— 拖拽时 --yaw 每帧变化会让这层渐变
+     反复重新光栅化，移动端（尤其 iOS Safari）会看到太阳位置闪烁。 */
   background: radial-gradient(ellipse at center, #fff8d6 1%, #ffe259 16%, #ffc21e 32%, #f9a413 48%, #f07f16 64%, #e06317 82%, #a8430e 100%);
-  /* 视角联动版：光球核心随视角轻微偏移 */
-  background: radial-gradient(ellipse at calc(50% + sin(var(--yaw, 0deg)) * 10%) calc(50% - sin(var(--pitch, 0deg)) * 10%), #fff8d6 1%, #ffe259 16%, #ffc21e 32%, #f9a413 48%, #f07f16 64%, #e06317 82%, #a8430e 100%);
   /* 宽高与阴影均按 --tex 超采样绘制，再由下方 transform 缩回，视觉尺寸不变（防缩放发糊） */
   height: calc(40px * var(--tex, 1));
   width: calc(40px * var(--tex, 1));
@@ -396,13 +467,46 @@ code {
   background-position: calc(-28px * var(--tex, 1)) calc(-103px * var(--tex, 1));
   background-size: 175%;
   z-index: 1000;
-  /* 太阳不在轨道上自转，静态反向抵消视角旋转即可保持正圆 */
-  -webkit-transform: rotateY(calc(-1 * var(--yaw, 0deg))) rotateX(calc(-1 * var(--pitch, 0deg))) scale(calc(var(--boost, 1) / var(--tex, 1)));
-          transform: rotateY(calc(-1 * var(--yaw, 0deg))) rotateX(calc(-1 * var(--pitch, 0deg))) scale(calc(var(--boost, 1) / var(--tex, 1)));
+  /* 太阳不在轨道上自转，静态反向抵消视角旋转即可保持正圆。
+     translateZ(1px) 把它从「与轨道圆盘共面」里抬出来：preserve-3d 下 z-index
+     不参与深度排序，共面图层在旋转时排序会抖动，表现为太阳位置闪烁。
+     放在最左侧，位移不受后面的 scale(1 / --tex) 缩放影响。 */
+  -webkit-transform: translateZ(1px) rotateY(calc(-1 * var(--yaw, 0deg))) rotateX(calc(-1 * var(--pitch, 0deg))) scale(calc(var(--boost, 1) / var(--tex, 1)));
+          transform: translateZ(1px) rotateY(calc(-1 * var(--yaw, 0deg))) rotateX(calc(-1 * var(--pitch, 0deg))) scale(calc(var(--boost, 1) / var(--tex, 1)));
+  /* 静态日冕：box-shadow 不再参与动画（呼吸效果见下方 .sun:after） */
   -webkit-box-shadow: 0 0 calc(10px * var(--tex, 1)) calc(2px * var(--tex, 1)) rgba(255, 107, 0, 0.4), 0 0 calc(22px * var(--tex, 1)) calc(11px * var(--tex, 1)) rgba(255, 203, 0, 0.13);
           box-shadow: 0 0 calc(10px * var(--tex, 1)) calc(2px * var(--tex, 1)) rgba(255, 107, 0, 0.4), 0 0 calc(22px * var(--tex, 1)) calc(11px * var(--tex, 1)) rgba(255, 203, 0, 0.13);
-  -webkit-animation: sunGlow 6s ease-in-out infinite;
-          animation: sunGlow 6s ease-in-out infinite;
+}
+/* 日冕呼吸改用独立伪元素：静态渐变贴图 + 只动 opacity 的动画。
+   旧实现让 sunGlow 逐帧改 .sun 的 box-shadow，而 box-shadow 无法走合成层；
+   放大后这个 320px 超采样层每帧重绘，再与 .universe 的 3D 变换叠加，
+   是手机端「太阳位置」残留闪烁的主因。现在贴图静止，GPU 只改混合因子。 */
+.solar-syst .universe > div.sun:after {
+  content: "";
+  position: absolute;
+  /* 向外扩 --tex * 25px，经父级 scale(1/--tex) 缩回后形成约 45px 半径的日冕 */
+  top: calc(-25px * var(--tex, 1));
+  left: calc(-25px * var(--tex, 1));
+  right: calc(-25px * var(--tex, 1));
+  bottom: calc(-25px * var(--tex, 1));
+  border-radius: 50%;
+  /* 中心 44% 对应光球本体，保持全透明，避免盖住太阳表面 */
+  background: radial-gradient(circle closest-side,
+    rgba(255, 176, 40, 0) 0 44%,
+    rgba(255, 176, 40, 0.34) 50%,
+    rgba(255, 122, 20, 0.18) 62%,
+    rgba(255, 90, 10, 0) 100%);
+  opacity: .8;
+  /* 特异性要高于 .solar-syst .universe > div:after 的 pointer-events: auto */
+  pointer-events: none;
+  -webkit-animation: sunGlowPulse 6s ease-in-out infinite;
+          animation: sunGlowPulse 6s ease-in-out infinite;
+}
+/* 拖拽 / 旋转期间连这个极廉价的 opacity 动画也暂停；插值连续，松手续播无跳变 */
+body.is-dragging .solar-syst .universe > div.sun:after,
+body.is-rotating .solar-syst .universe > div.sun:after {
+  -webkit-animation-play-state: paused;
+          animation-play-state: paused;
 }
 
 .mercury {
@@ -427,9 +531,9 @@ code {
     radial-gradient(circle at 45% 42%, #d0a06a, #a2642a 52%, #6b3c14 82%, #3a2008 100%);
   /* 视角联动版：转到背面看到夜半球，明暗界线随 yaw 扫过 */
   background:
-    radial-gradient(circle at calc(32% + sin(var(--yaw, 0deg)) * 36%) calc(28% - sin(var(--pitch, 0deg)) * 10%), rgba(255, 250, 235, 0.3) 0 5%, rgba(255, 250, 235, 0) 24%, rgba(8, 8, 20, 0) 44% 58%, rgba(6, 6, 16, 0.45) 78%, rgba(3, 3, 10, 0.75) 93%, rgba(3, 3, 10, 0.85) 100%),
-    radial-gradient(circle at calc(62% + sin(var(--yaw, 0deg)) * 34%) calc(56% - sin(var(--pitch, 0deg)) * 16%), rgba(62, 44, 30, 0.5) 0 10%, rgba(62, 44, 30, 0) 18%),
-    radial-gradient(circle at calc(46% + sin(var(--yaw, 0deg) + 140deg) * 34%) calc(40% - sin(var(--pitch, 0deg)) * 16%), rgba(255, 240, 220, 0.3) 0 7%, rgba(255, 240, 220, 0) 14%),
+    radial-gradient(circle at calc(32% + sin(var(--view-yaw, 0deg)) * 36%) calc(28% - sin(var(--view-pitch, 0deg)) * 10%), rgba(255, 250, 235, 0.3) 0 5%, rgba(255, 250, 235, 0) 24%, rgba(8, 8, 20, 0) 44% 58%, rgba(6, 6, 16, 0.45) 78%, rgba(3, 3, 10, 0.75) 93%, rgba(3, 3, 10, 0.85) 100%),
+    radial-gradient(circle at calc(62% + sin(var(--view-yaw, 0deg)) * 34%) calc(56% - sin(var(--view-pitch, 0deg)) * 16%), rgba(62, 44, 30, 0.5) 0 10%, rgba(62, 44, 30, 0) 18%),
+    radial-gradient(circle at calc(46% + sin(var(--view-yaw, 0deg) + 140deg) * 34%) calc(40% - sin(var(--view-pitch, 0deg)) * 16%), rgba(255, 240, 220, 0.3) 0 7%, rgba(255, 240, 220, 0) 14%),
     radial-gradient(circle at 45% 42%, #d0a06a, #a2642a 52%, #6b3c14 82%, #3a2008 100%);
   margin-top: calc(-2px * var(--tex, 1));
   margin-left: calc(-2px * var(--tex, 1));
@@ -456,8 +560,8 @@ code {
     radial-gradient(circle at 45% 42%, #ecd9a0, #beb768 52%, #85703a 82%, #4a3d1c 100%);
   /* 视角联动版：云带角度随 yaw 旋转，昼夜半球随之扫过 */
   background:
-    radial-gradient(circle at calc(32% + sin(var(--yaw, 0deg)) * 36%) calc(28% - sin(var(--pitch, 0deg)) * 10%), rgba(255, 250, 235, 0.3) 0 5%, rgba(255, 250, 235, 0) 24%, rgba(8, 8, 20, 0) 44% 58%, rgba(6, 6, 16, 0.45) 78%, rgba(3, 3, 10, 0.75) 93%, rgba(3, 3, 10, 0.85) 100%),
-    linear-gradient(calc(var(--yaw, 0deg) + 115deg), rgba(255, 252, 235, 0.32) 10% 20%, rgba(255, 252, 235, 0) 28% 46%, rgba(150, 128, 70, 0.28) 54% 66%, rgba(150, 128, 70, 0) 74%),
+    radial-gradient(circle at calc(32% + sin(var(--view-yaw, 0deg)) * 36%) calc(28% - sin(var(--view-pitch, 0deg)) * 10%), rgba(255, 250, 235, 0.3) 0 5%, rgba(255, 250, 235, 0) 24%, rgba(8, 8, 20, 0) 44% 58%, rgba(6, 6, 16, 0.45) 78%, rgba(3, 3, 10, 0.75) 93%, rgba(3, 3, 10, 0.85) 100%),
+    linear-gradient(calc(var(--view-yaw, 0deg) + 115deg), rgba(255, 252, 235, 0.32) 10% 20%, rgba(255, 252, 235, 0) 28% 46%, rgba(150, 128, 70, 0.28) 54% 66%, rgba(150, 128, 70, 0) 74%),
     radial-gradient(circle at 45% 42%, #ecd9a0, #beb768 52%, #85703a 82%, #4a3d1c 100%);
   margin-top: calc(-4px * var(--tex, 1));
   margin-left: calc(-4px * var(--tex, 1));
@@ -486,10 +590,10 @@ code {
     radial-gradient(circle at 45% 42%, #38b2ea, #11abe9 46%, #0d6da8 72%, #074566 100%);
   /* 视角联动版：大陆相位不同会相继转出视野，夜半球漆黑 */
   background:
-    radial-gradient(circle at calc(32% + sin(var(--yaw, 0deg)) * 36%) calc(28% - sin(var(--pitch, 0deg)) * 10%), rgba(255, 250, 235, 0.3) 0 5%, rgba(255, 250, 235, 0) 24%, rgba(8, 8, 20, 0) 44% 58%, rgba(6, 6, 16, 0.45) 78%, rgba(3, 3, 10, 0.75) 93%, rgba(3, 3, 10, 0.85) 100%),
-    radial-gradient(circle at calc(30% + sin(var(--yaw, 0deg)) * 30%) calc(16% - sin(var(--pitch, 0deg)) * 12%), rgba(255, 255, 255, 0.6) 0 10%, rgba(255, 255, 255, 0) 24%),
-    radial-gradient(circle at calc(64% + sin(var(--yaw, 0deg)) * 38%) calc(58% - sin(var(--pitch, 0deg)) * 16%), rgba(62, 132, 74, 0.78) 0 15%, rgba(62, 132, 74, 0) 30%),
-    radial-gradient(circle at calc(24% + sin(var(--yaw, 0deg) + 160deg) * 38%) calc(50% - sin(var(--pitch, 0deg)) * 16%), rgba(74, 148, 84, 0.7) 0 11%, rgba(74, 148, 84, 0) 26%),
+    radial-gradient(circle at calc(32% + sin(var(--view-yaw, 0deg)) * 36%) calc(28% - sin(var(--view-pitch, 0deg)) * 10%), rgba(255, 250, 235, 0.3) 0 5%, rgba(255, 250, 235, 0) 24%, rgba(8, 8, 20, 0) 44% 58%, rgba(6, 6, 16, 0.45) 78%, rgba(3, 3, 10, 0.75) 93%, rgba(3, 3, 10, 0.85) 100%),
+    radial-gradient(circle at calc(30% + sin(var(--view-yaw, 0deg)) * 30%) calc(16% - sin(var(--view-pitch, 0deg)) * 12%), rgba(255, 255, 255, 0.6) 0 10%, rgba(255, 255, 255, 0) 24%),
+    radial-gradient(circle at calc(64% + sin(var(--view-yaw, 0deg)) * 38%) calc(58% - sin(var(--view-pitch, 0deg)) * 16%), rgba(62, 132, 74, 0.78) 0 15%, rgba(62, 132, 74, 0) 30%),
+    radial-gradient(circle at calc(24% + sin(var(--view-yaw, 0deg) + 160deg) * 38%) calc(50% - sin(var(--view-pitch, 0deg)) * 16%), rgba(74, 148, 84, 0.7) 0 11%, rgba(74, 148, 84, 0) 26%),
     radial-gradient(circle at 45% 42%, #38b2ea, #11abe9 46%, #0d6da8 72%, #074566 100%);
   margin-top: calc(-3px * var(--tex, 1));
   margin-left: calc(-3px * var(--tex, 1));
@@ -542,9 +646,9 @@ code {
     radial-gradient(circle at 45% 42%, #f1f1f3, #d9d9d9 48%, #a3a3a8 78%, #5b5b60 100%);
   /* 视角联动版 */
   background:
-    radial-gradient(circle at calc(32% + sin(var(--yaw, 0deg)) * 36%) calc(28% - sin(var(--pitch, 0deg)) * 10%), rgba(255, 250, 235, 0.3) 0 5%, rgba(255, 250, 235, 0) 24%, rgba(8, 8, 20, 0) 44% 58%, rgba(6, 6, 16, 0.45) 78%, rgba(3, 3, 10, 0.75) 93%, rgba(3, 3, 10, 0.85) 100%),
-    radial-gradient(circle at calc(58% + sin(var(--yaw, 0deg)) * 36%) calc(60% - sin(var(--pitch, 0deg)) * 16%), rgba(96, 96, 102, 0.55) 0 12%, rgba(96, 96, 102, 0) 22%),
-    radial-gradient(circle at calc(42% + sin(var(--yaw, 0deg) + 150deg) * 36%) calc(40% - sin(var(--pitch, 0deg)) * 16%), rgba(120, 120, 126, 0.4) 0 9%, rgba(120, 120, 126, 0) 18%),
+    radial-gradient(circle at calc(32% + sin(var(--view-yaw, 0deg)) * 36%) calc(28% - sin(var(--view-pitch, 0deg)) * 10%), rgba(255, 250, 235, 0.3) 0 5%, rgba(255, 250, 235, 0) 24%, rgba(8, 8, 20, 0) 44% 58%, rgba(6, 6, 16, 0.45) 78%, rgba(3, 3, 10, 0.75) 93%, rgba(3, 3, 10, 0.85) 100%),
+    radial-gradient(circle at calc(58% + sin(var(--view-yaw, 0deg)) * 36%) calc(60% - sin(var(--view-pitch, 0deg)) * 16%), rgba(96, 96, 102, 0.55) 0 12%, rgba(96, 96, 102, 0) 22%),
+    radial-gradient(circle at calc(42% + sin(var(--view-yaw, 0deg) + 150deg) * 36%) calc(40% - sin(var(--view-pitch, 0deg)) * 16%), rgba(120, 120, 126, 0.4) 0 9%, rgba(120, 120, 126, 0) 18%),
     radial-gradient(circle at 45% 42%, #f1f1f3, #d9d9d9 48%, #a3a3a8 78%, #5b5b60 100%);
   margin-top: calc(-2px * var(--tex, 1));
   margin-left: calc(-2px * var(--tex, 1));
@@ -589,9 +693,9 @@ code {
     radial-gradient(circle at 45% 42%, #e8704a, #cf3921 48%, #8f2410 78%, #4c1104 100%);
   /* 视角联动版：极冠跟随俯仰角，暗斑随 yaw 转到背面 */
   background:
-    radial-gradient(circle at calc(32% + sin(var(--yaw, 0deg)) * 36%) calc(28% - sin(var(--pitch, 0deg)) * 10%), rgba(255, 250, 235, 0.3) 0 5%, rgba(255, 250, 235, 0) 24%, rgba(8, 8, 20, 0) 44% 58%, rgba(6, 6, 16, 0.45) 78%, rgba(3, 3, 10, 0.75) 93%, rgba(3, 3, 10, 0.85) 100%),
-    radial-gradient(circle at calc(48% + sin(var(--yaw, 0deg)) * 20%) calc(10% - sin(var(--pitch, 0deg)) * 14%), rgba(255, 255, 255, 0.85) 0 10%, rgba(255, 255, 255, 0) 24%),
-    radial-gradient(circle at calc(60% + sin(var(--yaw, 0deg) + 180deg) * 38%) calc(54% - sin(var(--pitch, 0deg)) * 16%), rgba(96, 36, 18, 0.5) 0 13%, rgba(96, 36, 18, 0) 26%),
+    radial-gradient(circle at calc(32% + sin(var(--view-yaw, 0deg)) * 36%) calc(28% - sin(var(--view-pitch, 0deg)) * 10%), rgba(255, 250, 235, 0.3) 0 5%, rgba(255, 250, 235, 0) 24%, rgba(8, 8, 20, 0) 44% 58%, rgba(6, 6, 16, 0.45) 78%, rgba(3, 3, 10, 0.75) 93%, rgba(3, 3, 10, 0.85) 100%),
+    radial-gradient(circle at calc(48% + sin(var(--view-yaw, 0deg)) * 20%) calc(10% - sin(var(--view-pitch, 0deg)) * 14%), rgba(255, 255, 255, 0.85) 0 10%, rgba(255, 255, 255, 0) 24%),
+    radial-gradient(circle at calc(60% + sin(var(--view-yaw, 0deg) + 180deg) * 38%) calc(54% - sin(var(--view-pitch, 0deg)) * 16%), rgba(96, 36, 18, 0.5) 0 13%, rgba(96, 36, 18, 0) 26%),
     radial-gradient(circle at 45% 42%, #e8704a, #cf3921 48%, #8f2410 78%, #4c1104 100%);
   margin-top: calc(-3px * var(--tex, 1));
   margin-left: calc(-3px * var(--tex, 1));
@@ -619,9 +723,9 @@ code {
     radial-gradient(circle at 45% 42%, #e6b67a, #c07a3a 50%, #8a4d1e 80%, #4c270c 100%);
   /* 视角联动版：条带随 yaw 绕轴旋转，转到背面时夜半球 nearly 黑 */
   background:
-    radial-gradient(circle at calc(32% + sin(var(--yaw, 0deg)) * 36%) calc(28% - sin(var(--pitch, 0deg)) * 10%), rgba(255, 250, 235, 0.3) 0 5%, rgba(255, 250, 235, 0) 24%, rgba(8, 8, 20, 0) 44% 58%, rgba(6, 6, 16, 0.45) 78%, rgba(3, 3, 10, 0.75) 93%, rgba(3, 3, 10, 0.85) 100%),
-    radial-gradient(circle at calc(62% + sin(var(--yaw, 0deg)) * 42%) calc(64% - sin(var(--pitch, 0deg)) * 18%), rgba(178, 58, 28, 0.85) 0 9%, rgba(178, 58, 28, 0) 24%),
-    linear-gradient(calc(var(--yaw, 0deg) + 100deg), rgba(122, 74, 38, 0.42) 4% 10%, rgba(122, 74, 38, 0) 14% 22%, rgba(248, 228, 196, 0.5) 26% 33%, rgba(248, 228, 196, 0) 37% 45%, rgba(154, 94, 46, 0.42) 49% 57%, rgba(154, 94, 46, 0) 61% 72%, rgba(244, 222, 190, 0.45) 76% 84%, rgba(244, 222, 190, 0) 88%),
+    radial-gradient(circle at calc(32% + sin(var(--view-yaw, 0deg)) * 36%) calc(28% - sin(var(--view-pitch, 0deg)) * 10%), rgba(255, 250, 235, 0.3) 0 5%, rgba(255, 250, 235, 0) 24%, rgba(8, 8, 20, 0) 44% 58%, rgba(6, 6, 16, 0.45) 78%, rgba(3, 3, 10, 0.75) 93%, rgba(3, 3, 10, 0.85) 100%),
+    radial-gradient(circle at calc(62% + sin(var(--view-yaw, 0deg)) * 42%) calc(64% - sin(var(--view-pitch, 0deg)) * 18%), rgba(178, 58, 28, 0.85) 0 9%, rgba(178, 58, 28, 0) 24%),
+    linear-gradient(calc(var(--view-yaw, 0deg) + 100deg), rgba(122, 74, 38, 0.42) 4% 10%, rgba(122, 74, 38, 0) 14% 22%, rgba(248, 228, 196, 0.5) 26% 33%, rgba(248, 228, 196, 0) 37% 45%, rgba(154, 94, 46, 0.42) 49% 57%, rgba(154, 94, 46, 0) 61% 72%, rgba(244, 222, 190, 0.45) 76% 84%, rgba(244, 222, 190, 0) 88%),
     radial-gradient(circle at 45% 42%, #e6b67a, #c07a3a 50%, #8a4d1e 80%, #4c270c 100%);
   margin-top: calc(-9px * var(--tex, 1));
   margin-left: calc(-9px * var(--tex, 1));
@@ -668,8 +772,8 @@ code {
     radial-gradient(circle at 45% 42%, #f0dab0, #cfa878 50%, #9a7748 80%, #57422a 100%);
   /* 视角联动版 */
   background:
-    radial-gradient(circle at calc(32% + sin(var(--yaw, 0deg)) * 36%) calc(28% - sin(var(--pitch, 0deg)) * 10%), rgba(255, 250, 235, 0.3) 0 5%, rgba(255, 250, 235, 0) 24%, rgba(8, 8, 20, 0) 44% 58%, rgba(6, 6, 16, 0.45) 78%, rgba(3, 3, 10, 0.75) 93%, rgba(3, 3, 10, 0.85) 100%),
-    linear-gradient(calc(var(--yaw, 0deg) + 100deg), rgba(196, 156, 100, 0.32) 8% 16%, rgba(196, 156, 100, 0) 20% 34%, rgba(253, 240, 214, 0.4) 38% 48%, rgba(253, 240, 214, 0) 52% 66%, rgba(206, 166, 110, 0.3) 70% 80%, rgba(206, 166, 110, 0) 84%),
+    radial-gradient(circle at calc(32% + sin(var(--view-yaw, 0deg)) * 36%) calc(28% - sin(var(--view-pitch, 0deg)) * 10%), rgba(255, 250, 235, 0.3) 0 5%, rgba(255, 250, 235, 0) 24%, rgba(8, 8, 20, 0) 44% 58%, rgba(6, 6, 16, 0.45) 78%, rgba(3, 3, 10, 0.75) 93%, rgba(3, 3, 10, 0.85) 100%),
+    linear-gradient(calc(var(--view-yaw, 0deg) + 100deg), rgba(196, 156, 100, 0.32) 8% 16%, rgba(196, 156, 100, 0) 20% 34%, rgba(253, 240, 214, 0.4) 38% 48%, rgba(253, 240, 214, 0) 52% 66%, rgba(206, 166, 110, 0.3) 70% 80%, rgba(206, 166, 110, 0) 84%),
     radial-gradient(circle at 45% 42%, #f0dab0, #cfa878 50%, #9a7748 80%, #57422a 100%);
   margin-top: calc(-6px * var(--tex, 1));
   margin-left: calc(-6px * var(--tex, 1));
@@ -716,7 +820,7 @@ code {
     radial-gradient(circle at 45% 42%, #dcf6f3, #b5e3e3 48%, #7dabab 78%, #457575 100%);
   /* 视角联动版 */
   background:
-    radial-gradient(circle at calc(32% + sin(var(--yaw, 0deg)) * 36%) calc(28% - sin(var(--pitch, 0deg)) * 10%), rgba(255, 250, 235, 0.3) 0 5%, rgba(255, 250, 235, 0) 24%, rgba(8, 8, 20, 0) 44% 58%, rgba(6, 6, 16, 0.45) 78%, rgba(3, 3, 10, 0.75) 93%, rgba(3, 3, 10, 0.85) 100%),
+    radial-gradient(circle at calc(32% + sin(var(--view-yaw, 0deg)) * 36%) calc(28% - sin(var(--view-pitch, 0deg)) * 10%), rgba(255, 250, 235, 0.3) 0 5%, rgba(255, 250, 235, 0) 24%, rgba(8, 8, 20, 0) 44% 58%, rgba(6, 6, 16, 0.45) 78%, rgba(3, 3, 10, 0.75) 93%, rgba(3, 3, 10, 0.85) 100%),
     radial-gradient(circle at 45% 42%, #dcf6f3, #b5e3e3 48%, #7dabab 78%, #457575 100%);
   margin-top: calc(-5px * var(--tex, 1));
   margin-left: calc(-5px * var(--tex, 1));
@@ -764,9 +868,9 @@ code {
     radial-gradient(circle at 45% 42%, #5593cf, #175e9e 48%, #0d3c6e 78%, #072346 100%);
   /* 视角联动版：大暗斑随 yaw 绕轴转动 */
   background:
-    radial-gradient(circle at calc(32% + sin(var(--yaw, 0deg)) * 36%) calc(28% - sin(var(--pitch, 0deg)) * 10%), rgba(255, 250, 235, 0.3) 0 5%, rgba(255, 250, 235, 0) 24%, rgba(8, 8, 20, 0) 44% 58%, rgba(6, 6, 16, 0.45) 78%, rgba(3, 3, 10, 0.75) 93%, rgba(3, 3, 10, 0.85) 100%),
-    radial-gradient(circle at calc(58% + sin(var(--yaw, 0deg)) * 40%) calc(62% - sin(var(--pitch, 0deg)) * 18%), rgba(8, 28, 66, 0.6) 0 11%, rgba(8, 28, 66, 0) 24%),
-    linear-gradient(calc(var(--yaw, 0deg) + 105deg), rgba(255, 255, 255, 0.2) 18% 28%, rgba(255, 255, 255, 0) 36% 56%, rgba(255, 255, 255, 0.14) 64% 72%, rgba(255, 255, 255, 0) 80%),
+    radial-gradient(circle at calc(32% + sin(var(--view-yaw, 0deg)) * 36%) calc(28% - sin(var(--view-pitch, 0deg)) * 10%), rgba(255, 250, 235, 0.3) 0 5%, rgba(255, 250, 235, 0) 24%, rgba(8, 8, 20, 0) 44% 58%, rgba(6, 6, 16, 0.45) 78%, rgba(3, 3, 10, 0.75) 93%, rgba(3, 3, 10, 0.85) 100%),
+    radial-gradient(circle at calc(58% + sin(var(--view-yaw, 0deg)) * 40%) calc(62% - sin(var(--view-pitch, 0deg)) * 18%), rgba(8, 28, 66, 0.6) 0 11%, rgba(8, 28, 66, 0) 24%),
+    linear-gradient(calc(var(--view-yaw, 0deg) + 105deg), rgba(255, 255, 255, 0.2) 18% 28%, rgba(255, 255, 255, 0) 36% 56%, rgba(255, 255, 255, 0.14) 64% 72%, rgba(255, 255, 255, 0) 80%),
     radial-gradient(circle at 45% 42%, #5593cf, #175e9e 48%, #0d3c6e 78%, #072346 100%);
   margin-top: calc(-5px * var(--tex, 1));
   margin-left: calc(-5px * var(--tex, 1));
@@ -803,18 +907,19 @@ code {
   z-index: 50;
   -webkit-animation: orb calc(var(--earth-year) * 5.9985276) linear infinite;
           animation: orb calc(var(--earth-year) * 5.9985276) linear infinite;
-  overflow: hidden;
-  /* 关键：带纹理的圆点其实画到了 r≈200，靠 overflow 裁剪在 r=170。
-     部分移动浏览器（尤其 iOS Safari）对 3D 合成层的 overflow+圆角裁剪会失效，
-     clip-path 对合成层更可靠。 */
+  /* 只保留一层裁剪：clip-path 会裁掉整个子树（含两个伪元素画到 r≈200 的点阵），
+     原先并用的 overflow:hidden + 三个 clip-path 会各建一份 mask 合成层，
+     在 iOS Safari 上随 orb 每帧旋转反复分块光栅化（闪烁）。 */
   -webkit-clip-path: circle(170px);
           clip-path: circle(170px);
 }
-/* 伪元素同样裁到 r=170（防移动端 overflow 裁剪失效漏点到木星轨道之外） */
-.asteroids-belt:before,
-.asteroids-belt:after {
-  -webkit-clip-path: circle(170px);
-          clip-path: circle(170px);
+/* opacity<1 与 clip-path 本来就会把 preserve-3d 压平为 flat；显式写出来，
+   消除「声明了 preserve-3d 又被隐式压平」的不确定性导致的深度排序抖动。
+   两层点阵都是纯 2D 纹理，不需要 3D 上下文。
+   特异性须高于 .solar-syst .universe > div 的 preserve-3d 声明。 */
+.solar-syst .universe > div.asteroids-belt {
+  -webkit-transform-style: flat;
+          transform-style: flat;
 }
 .asteroids-belt:before {
   top: 50%;
@@ -870,8 +975,8 @@ code {
     radial-gradient(circle at 45% 42%, #f4ead9, #e6e0d8 48%, #a98f6e 78%, #5c4730 100%);
   /* 视角联动版 */
   background:
-    radial-gradient(circle at calc(32% + sin(var(--yaw, 0deg)) * 36%) calc(28% - sin(var(--pitch, 0deg)) * 10%), rgba(255, 250, 235, 0.3) 0 5%, rgba(255, 250, 235, 0) 24%, rgba(8, 8, 20, 0) 44% 58%, rgba(6, 6, 16, 0.45) 78%, rgba(3, 3, 10, 0.75) 93%, rgba(3, 3, 10, 0.85) 100%),
-    radial-gradient(circle at calc(56% + sin(var(--yaw, 0deg)) * 36%) calc(60% - sin(var(--pitch, 0deg)) * 16%), rgba(255, 246, 226, 0.9) 0 16%, rgba(255, 246, 226, 0) 32%),
+    radial-gradient(circle at calc(32% + sin(var(--view-yaw, 0deg)) * 36%) calc(28% - sin(var(--view-pitch, 0deg)) * 10%), rgba(255, 250, 235, 0.3) 0 5%, rgba(255, 250, 235, 0) 24%, rgba(8, 8, 20, 0) 44% 58%, rgba(6, 6, 16, 0.45) 78%, rgba(3, 3, 10, 0.75) 93%, rgba(3, 3, 10, 0.85) 100%),
+    radial-gradient(circle at calc(56% + sin(var(--view-yaw, 0deg)) * 36%) calc(60% - sin(var(--view-pitch, 0deg)) * 16%), rgba(255, 246, 226, 0.9) 0 16%, rgba(255, 246, 226, 0) 32%),
     radial-gradient(circle at 45% 42%, #f4ead9, #e6e0d8 48%, #a98f6e 78%, #5c4730 100%);
   margin-top: calc(-1.5px * var(--tex, 1));
   margin-left: calc(-1.5px * var(--tex, 1));
@@ -933,7 +1038,12 @@ code {
 
 /* 星球「面向镜头」：父级是 rotateX(--pitch) rotateY(--yaw) 再叠轨道自转 rotate(-θ)，
    这里用 rotate(θ) + 反向视角旋转把三者全部抵消，使星球恒为正圆。
-   轨道线（父元素的 border）不受影响，仍会正常倾斜成椭圆。 */
+   轨道线（父元素的 border）不受影响，仍会正常倾斜成椭圆。
+   关键帧引用 --yaw / --pitch 是有意的：视角每帧变化就必须同步补偿，否则星球
+   会跟着舞台倾斜成椭圆。关键帧重算已由两处控制：js/view.js 的 rAF 合并写入
+   （一帧一次、量化到两位小数），以及 is-rotating 期间冻结命中（杜绝 hover
+   引起的 --s 跳变）。刻意不像 --view-* 那样换成冻结版变量 —— 那会让拖拽
+   过程中的星球明显变形，代价大于收益。 */
 @-webkit-keyframes billboard {
   from {
     -webkit-transform: rotate(0deg) rotateY(calc(-1 * var(--yaw, 0deg))) rotateX(calc(-1 * var(--pitch, 0deg))) scale(var(--s, 1));
@@ -955,26 +1065,14 @@ code {
   }
 }
 
-/* 太阳日冕呼吸 */
-@-webkit-keyframes sunGlow {
-  0%, 100% {
-    -webkit-box-shadow: 0 0 calc(10px * var(--tex, 1)) calc(2px * var(--tex, 1)) rgba(255, 107, 0, 0.4), 0 0 calc(22px * var(--tex, 1)) calc(11px * var(--tex, 1)) rgba(255, 203, 0, 0.13);
-            box-shadow: 0 0 calc(10px * var(--tex, 1)) calc(2px * var(--tex, 1)) rgba(255, 107, 0, 0.4), 0 0 calc(22px * var(--tex, 1)) calc(11px * var(--tex, 1)) rgba(255, 203, 0, 0.13);
-  }
-  50% {
-    -webkit-box-shadow: 0 0 calc(16px * var(--tex, 1)) calc(4px * var(--tex, 1)) rgba(255, 107, 0, 0.55), 0 0 calc(34px * var(--tex, 1)) calc(18px * var(--tex, 1)) rgba(255, 203, 0, 0.22);
-            box-shadow: 0 0 calc(16px * var(--tex, 1)) calc(4px * var(--tex, 1)) rgba(255, 107, 0, 0.55), 0 0 calc(34px * var(--tex, 1)) calc(18px * var(--tex, 1)) rgba(255, 203, 0, 0.22);
-  }
+/* 太阳日冕呼吸（只动 opacity，静态贴图走合成层，零重绘） */
+@-webkit-keyframes sunGlowPulse {
+  0%, 100% { opacity: .55; }
+  50%      { opacity: 1; }
 }
-@keyframes sunGlow {
-  0%, 100% {
-    -webkit-box-shadow: 0 0 calc(10px * var(--tex, 1)) calc(2px * var(--tex, 1)) rgba(255, 107, 0, 0.4), 0 0 calc(22px * var(--tex, 1)) calc(11px * var(--tex, 1)) rgba(255, 203, 0, 0.13);
-            box-shadow: 0 0 calc(10px * var(--tex, 1)) calc(2px * var(--tex, 1)) rgba(255, 107, 0, 0.4), 0 0 calc(22px * var(--tex, 1)) calc(11px * var(--tex, 1)) rgba(255, 203, 0, 0.13);
-  }
-  50% {
-    -webkit-box-shadow: 0 0 calc(16px * var(--tex, 1)) calc(4px * var(--tex, 1)) rgba(255, 107, 0, 0.55), 0 0 calc(34px * var(--tex, 1)) calc(18px * var(--tex, 1)) rgba(255, 203, 0, 0.22);
-            box-shadow: 0 0 calc(16px * var(--tex, 1)) calc(4px * var(--tex, 1)) rgba(255, 107, 0, 0.55), 0 0 calc(34px * var(--tex, 1)) calc(18px * var(--tex, 1)) rgba(255, 203, 0, 0.22);
-  }
+@keyframes sunGlowPulse {
+  0%, 100% { opacity: .55; }
+  50%      { opacity: 1; }
 }
 
 /* 星空明暗呼吸（只动 opacity，可走合成层，开销极低） */
@@ -1012,7 +1110,7 @@ code {
   .solar-syst { --scale: .34; --boost: 2; }
 }
 
-/* ── 悬停信息卡：用 :has() 把「悬停轨道」映射到对应卡片 ──── */
+/* ── 悬停信息卡：用 :has() 把「悬停 / 选中天体」映射到对应卡片 ──── */
 .info-panel {
   position: fixed;
   right: 26px;
@@ -1035,11 +1133,12 @@ code {
   display: none;
   padding: 16px 18px 18px;
   border-radius: 14px;
-  background: linear-gradient(160deg, rgba(30, 39, 62, 0.88), rgba(9, 12, 21, 0.92));
+  /* 不用 backdrop-filter：卡片浮在 3D 舞台上方，舞台每帧变换时 blur 都会
+     重新采样整页背景，移动端代价极高且容易闪烁。背景本身已接近不透明，
+     直接提高不透明度即可维持可读性。 */
+  background: linear-gradient(160deg, rgba(30, 39, 62, 0.94), rgba(9, 12, 21, 0.96));
   border: 1px solid rgba(255, 255, 255, 0.14);
-  -webkit-backdrop-filter: blur(10px);
-          backdrop-filter: blur(10px);
-  box-shadow: 0 20px 46px rgba(0, 0, 0, 0.5);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
   -webkit-animation: cardIn .2s ease-out;
           animation: cardIn .2s ease-out;
 }
@@ -1103,34 +1202,60 @@ code {
   opacity: .62;
 }
 
-/* 同时支持 :hover 与 :focus —— 触屏点一下、键盘 Tab 也能出卡片 */
-body:has(.sun:is(:hover, :focus))            .card-sun,
-body:has(.mercury:is(:hover, :focus))        .card-mercury,
-body:has(.venus:is(:hover, :focus))          .card-venus,
-body:has(.earth:is(:hover, :focus))          .card-earth,
-body:has(.moon:is(:hover, :focus))           .card-moon,
-body:has(.mars:is(:hover, :focus))           .card-mars,
-body:has(.asteroids-belt:is(:hover, :focus)) .card-belt,
-body:has(.jupiter:is(:hover, :focus))        .card-jupiter,
-body:has(.saturn:is(:hover, :focus))         .card-saturn,
-body:has(.uranus:is(:hover, :focus))         .card-uranus,
-body:has(.neptune:is(:hover, :focus))        .card-neptune,
-body:has(.pluto:is(:hover, :focus))          .card-pluto {
+/* 旋转期间冻结命中与反馈：触屏 :hover 有粘滞性，滑动时天体不断进出指针下方，
+   hover 反馈会反复切换，12 条 :has() 规则也会反复求值、卡片反复 display 切换。
+   JS 只在位移超过点按阈值后才加 is-rotating，所以单纯点按天体、点击左侧列表、
+   键盘 Tab 全都不受影响。
+   !important 用于盖过 .solar-syst .universe > div:before/:after 上特异性更高的
+   pointer-events: auto。下面的 transition 冻结是防御性兜底：舞台内的反馈已改为
+   一次性静态切换，即便将来给某层加回过渡，旋转期间也不会逐帧重绘。 */
+body.is-rotating .solar-syst .universe,
+body.is-rotating .solar-syst .universe *,
+body.is-rotating .solar-syst .universe *:before,
+body.is-rotating .solar-syst .universe *:after {
+  pointer-events: none !important;
+}
+body.is-rotating .solar-syst div,
+body.is-rotating .solar-syst div:before,
+body.is-rotating .solar-syst div:after {
+  -webkit-transition: none !important;
+          transition: none !important;
+}
+
+/* 同时支持 :hover 与 :focus —— 触屏点一下、键盘 Tab 也能出卡片。
+   加上 :not(.is-dragging):not(.is-rotating) 后，拖拽 / 旋转期间这些规则整体
+   不匹配（此时 :focus 仍可能稳定命中），既不会让卡片闪现，也省掉每帧对整棵
+   DOM 的 :has() 求值。 */
+body:not(.is-dragging):not(.is-rotating):has(.sun:is(:hover, :focus))            .card-sun,
+body:not(.is-dragging):not(.is-rotating):has(.mercury:is(:hover, :focus))        .card-mercury,
+body:not(.is-dragging):not(.is-rotating):has(.venus:is(:hover, :focus))          .card-venus,
+body:not(.is-dragging):not(.is-rotating):has(.earth:is(:hover, :focus))          .card-earth,
+body:not(.is-dragging):not(.is-rotating):has(.moon:is(:hover, :focus))           .card-moon,
+body:not(.is-dragging):not(.is-rotating):has(.mars:is(:hover, :focus))           .card-mars,
+body:not(.is-dragging):not(.is-rotating):has(.asteroids-belt:is(:hover, :focus)) .card-belt,
+body:not(.is-dragging):not(.is-rotating):has(.jupiter:is(:hover, :focus))        .card-jupiter,
+body:not(.is-dragging):not(.is-rotating):has(.saturn:is(:hover, :focus))         .card-saturn,
+body:not(.is-dragging):not(.is-rotating):has(.uranus:is(:hover, :focus))         .card-uranus,
+body:not(.is-dragging):not(.is-rotating):has(.neptune:is(:hover, :focus))        .card-neptune,
+body:not(.is-dragging):not(.is-rotating):has(.pluto:is(:hover, :focus))          .card-pluto {
   display: block;
 }
-body:has(.solar-syst div:is(:hover, :focus)) .info-hint {
+body:not(.is-dragging):not(.is-rotating):has(.solar-syst div:is(:hover, :focus)) .info-hint {
   display: none;
 }
+/* 天体有自己的可见焦点反馈（轨道提亮 + 本体放大光晕 / 太阳更亮的日冕 /
+   小行星带的高亮环带）与数据卡，去掉默认 outline 不会丢失焦点可见性。
+   与 404 页不同，那里此前抹掉轮廓却没有任何替代。 */
 .solar-syst div:focus {
   outline: none;
 }
-/* 正在拖拽视角时不要弹数据卡（.card 的 :has 规则特异性更高，故用 !important） */
+/* 正在拖拽视角时不要弹数据卡（兜底，防止 :has 规则特异性变化） */
 body.is-dragging .card {
   display: none !important;
 }
 /* 月球是 .earth 的子元素：悬停 / 选中月球会同时触发祖先 .earth 的 :hover，
    这里抑制地球卡，保证只显示月球卡 */
-body:has(.moon:is(:hover, :focus)) .card-earth {
+body:not(.is-rotating):has(.moon:is(:hover, :focus)) .card-earth {
   display: none !important;
 }
 
@@ -1190,6 +1315,15 @@ body:has(.moon:is(:hover, :focus)) .card-earth {
   .solar-syst div:after,
   .solar-syst:before,
   .solar-syst:after {
+    -webkit-animation: none !important;
+            animation: none !important;
+    -webkit-transition: none !important;
+            transition: none !important;
+  }
+  /* 卡片与图例在 .solar-syst 之外，上面那条规则覆盖不到：cardIn 的位移淡入
+     与列表项的悬停过渡同样属于「动态效果」，一并关掉。 */
+  .card,
+  .legend button {
     -webkit-animation: none !important;
             animation: none !important;
     -webkit-transition: none !important;

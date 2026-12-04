@@ -998,15 +998,19 @@ body {
   cursor: pointer;
   z-index: 999;
   text-shadow: 4px 4px 4px rgba(0, 0, 0, 0.2);
-  transition: transform 0.25s ease, background-color 0.25s ease, box-shadow 0.25s ease;
+  /* 不过渡 box-shadow：大阴影无法走合成层，插值会逐帧重绘（与主页面策略一致） */
+  transition: transform 0.25s ease, background-color 0.25s ease;
 }
 .btn:hover {
   transform: translateY(-3px);
   background-color: rgba(255, 255, 255, 0.22);
   box-shadow: 0 10px 26px rgba(255, 255, 255, 0.28);
 }
-.btn:focus {
-  outline: 0;
+/* 不要用 outline:0 抹掉焦点轮廓却又不给替代：键盘用户会看不到落点。
+   :focus-visible 只在键盘导航时显示；旧浏览器不支持时退回默认 outline。 */
+.btn:focus-visible {
+  outline: 3px solid #ffd000;
+  outline-offset: 4px;
 }
 
 .moon {
@@ -1599,6 +1603,10 @@ body {
   .wing-right-top {
     -webkit-animation: none !important;
             animation: none !important;
+  }
+  .btn {
+    -webkit-transition: none !important;
+            transition: none !important;
   }
 }
 </style>

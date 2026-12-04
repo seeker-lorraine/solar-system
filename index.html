@@ -4,7 +4,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="纯 HTML + CSS 实现的太阳系公转动画：太阳、八大行星、冥王星与小行星带按真实公转周期等比运行，零 JavaScript。悬停轨道可查看天体真实数据。">
+  <meta name="description" content="CSS 绘制的太阳系公转动画：太阳、八大行星、冥王星与小行星带按真实公转周期等比运行；拖拽可 360° 旋转视角，滚轮 / 双指缩放，悬停或点按天体可查看真实数据。">
   <meta name="theme-color" content="#050608">
   <title>太阳系 · Solar System</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='6' fill='%23ffd000'/><circle cx='16' cy='16' r='12' fill='none' stroke='%2366a6e5' stroke-width='1.5'/></svg>">
@@ -18,7 +18,7 @@
   <div class="description">
     <h1>太阳系</h1>
     <hr>
-    <p>纯 HTML + CSS 绘制，零 JavaScript。所有天体按真实公转周期等比运行：<strong>地球一年 = 30 秒</strong>。</p>
+    <p>CSS 绘制的太阳系，原生 JS 负责视角交互。所有天体按真实公转周期等比运行：<strong>地球一年 = 30 秒</strong>。</p>
     <ul class="legend">
       <li><button type="button" data-target="sun"><i class="dot dot-sun"></i><span class="name">太阳</span><span class="period">恒星</span></button></li>
       <li><button type="button" data-target="mercury"><i class="dot dot-mercury"></i><span class="name">水星</span><span class="period">87.5 天</span></button></li>
@@ -33,7 +33,7 @@
       <li><button type="button" data-target="neptune"><i class="dot dot-neptune"></i><span class="name">海王星</span><span class="period">165 年</span></button></li>
       <li><button type="button" data-target="pluto"><i class="dot dot-pluto"></i><span class="name">冥王星</span><span class="period">248 年</span></button></li>
     </ul>
-    <p class="tip">拖拽可 360° 旋转视角；滚轮 / 双指缩放；双击（移动端双指轻点两下）复位。</p>
+    <p class="tip">拖拽可 360° 旋转视角；滚轮 / 双指缩放；双击（移动端轻点两下）复位。</p>
     <p class="author">Made with <span class="heart">&hearts;</span> by Lorraine</p>
   </div>
 
